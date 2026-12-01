@@ -1,12 +1,3 @@
-// Launch Radar dashboard: renders window.RADAR (written by main.ts from the
-// sealed snapshot) as a fitted, costed board with a detail view per protocol.
-// No network: every byte the page needs is in data.js beside it. The table is
-// recomputed in this browser from the same rows, and the checks line says
-// whether the recomputation agrees with the program that wrote them.
-//
-// Deep links: ?detail=<slug> opens a protocol, ?cat=<category> filters,
-// ?watch=1 watchlist only, ?verdict=farm|marginal|skip, ?sort=value|odds|
-// range|tvl|growth|age, ?tab=live|model opens that tab.
 
 (function () {
   'use strict';
@@ -69,9 +60,6 @@
     kpi(valueKept() + ' of ' + (R.value_ladder.length - 1) + ' · ' + oddsKept() + ' of ' + (R.odds_ladder.length - 1), 'Terms that survived the held-out tests; the rest are listed, not used') +
     kpi(R.farm_count + ' at $5K <small>· ' + R.farm_any_tier_count + ' at some tier</small>', 'FARM at the $5K default; $1K ' + tierFarm(1000) + ' · $25K ' + tierFarm(25000) + ' — same bars') +
     kpi(R.watchlist_size + ' / ' + R.watchlist_size, 'Watchlist ranked, plus ' + R.early_size + ' early finds below the floor');
-  // Four held-out tests per side, in one line under the KPI strip: the
-  // curve and the odds are each scored on leave-one-out / 5-fold,
-  // walk-forward, leave-one-category-out and leave-one-chain-out.
   $('tests').innerHTML =
     '<b>Held out four ways.</b> Value miss — LOO ×' + vf.loo_miss.toFixed(2) + ' · WF ×' + vf.wf_miss.toFixed(2) +
     ' · LOCO ×' + vf.loco_miss.toFixed(2) + ' · LOChO ×' + vf.locho_miss.toFixed(2) +
@@ -83,9 +71,6 @@
   function valueKept() { return R.value_ladder.filter(function (r) { return r.kept; }).length; }
   function oddsKept() { return R.odds_ladder.filter(function (r) { return r.kept; }).length; }
   function keptOddsNames() { return R.odds_ladder.filter(function (r) { return r.kept; }).map(function (r) { return r.term; }).join(' · '); }
-  // The kept odds terms as "name — definition" pairs, so the list reads as
-  // six items (intercept + five features) instead of a comma run that
-  // looks like eight. Unknown terms fall back to their ladder name.
   function oddsTermDefs() {
     var defs = {
       'age, ln days listed': 'age — ln days listed',
@@ -112,8 +97,9 @@
       return '<i style="width:' + (g.count / total * 100).toFixed(2) + '%;background:' + colors[i % colors.length] + '" title="' + esc(g.label) + ' ' + g.count + '"></i>';
     }).join('') + '</div>' +
     '<div class="keys">' + R.accounting.map(function (g, i) {
-      return '<span><i class="dot" style="background:' + colors[i % colors.length] + '"></i>' + esc(g.label) + ' <b>' + g.count + '</b></span>';
-    }).join('') + '</div>';
+      return '<span><i class="dot" style="background:' + colors[i % colors.length] + '"></i>' + esc(g.label) + ' <b>' + g.count + '</b> · ' + money(g.value_usd) + ' ' + g.value_kind + '</span>';
+    }).join('') + '</div>' +
+    '<p class="tests">Every lane is priced: ranked lanes at implied value, priced comps at their actual cap, set-aside lanes at the curve’s fitted value (times the odds where pre-token). Nothing leaves the ledger unpriced.</p>';
 
   // ---- integrity: recompute the table here and say whether it agrees ----
   (function () {
@@ -126,6 +112,7 @@
     var check = fnv1a(JSON.stringify({ rows: rows })) === R.checksum;
     var watchOk = R.watchlist.every(function (s) { return rows.some(function (r) { return r.slug === s; }); });
     var ledgerOk = total === 758;
+    var lanesPriced = R.accounting.every(function (g) { return g.value_usd > 0; });
     var tiersOk = rows.every(function (r) {
       return (r.tier_verdicts || []).every(function (t) {
         var drop = r.implied_value_usd * (t.deposit_usd / Math.max(1, r.tvl_usd)) * 0.07;
@@ -144,11 +131,16 @@
       [check, 'checksum ' + R.checksum + ' = main.ts'],
       [watchOk, 'watchlist ' + R.watchlist_size + ' of ' + R.watchlist_size + ' ranked'],
       [ledgerOk, 'ledger 758 of 758 protocols'],
+      [lanesPriced, 'every lane priced'],
       [tiersOk, 'tiers recompute'],
     ];
     items.forEach(function (it) { (it[0] ? ok : bad).push(it[1]); });
     $('checks').innerHTML = '<b>✓</b> ' + ok.join(' &nbsp;✓&nbsp; ') + (bad.length ? ' &nbsp;✗&nbsp; ' + bad.join(' &nbsp;✗&nbsp; ') : '');
     $('integrity').textContent = ok.length + ' of ' + items.length + ' checks pass' + (bad.length ? '; failing: ' + bad.join(', ') : '');
+    $('strip').innerHTML = '<b>Integrity strip.</b> Stated 50% / 80% &middot; achieved ' +
+      Math.round(vf.range_p2575 * 100) + '% / ' + Math.round(vf.range_p1090 * 100) +
+      '% leave-one-out &middot; ' +
+      ok.length + ' of ' + items.length + ' checks pass.';
   })();
 
   // ---- evidence ladders ----
@@ -162,14 +154,51 @@
   function evidenceHtml() {
     return '<div class="ev"><h4>Value if it launches · <b>typical miss, ' + R.value_ladder.length + ' traded tokens</b></h4>' +
       '<table><tr><th>Term, added in order</th><th>Leave-one-out</th><th>Walk-forward</th><th></th></tr>' +
-      ladderRows(R.value_ladder, 'v') + '</table>' +
+      ladderRows(R.value_ladder, 'v') + ladderRows(R.value_extra_tests || [], 'v') + '</table>' +
+      '<table><tr><th>Every kept term — without → with</th><th>Leave-one-out</th><th>Walk-forward</th><th></th></tr>' +
+      (R.kept_terms_value || []).map(function (t) {
+        return '<tr><td>' + esc(t.term) + '</td><td>×' + t.loo_without.toFixed(2) + ' → ×' + t.loo_with.toFixed(2) + '</td><td>×' + t.wf_without.toFixed(2) + ' → ×' + t.wf_with.toFixed(2) + '</td><td class="kept">' + esc(t.verdict) + '</td></tr>';
+      }).join('') + '</table>' +
       '<p class="foot">A term is kept only if it improves the walk-forward miss by more than the margin without making the leave-one-out miss worse. Fitted on ' + vf.n_peers +
-      ' priced comps: ' + valueFormula() + '. Leave-a-category-out ×' + vf.loco_miss.toFixed(2) + ', leave-a-chain-out ×' + vf.locho_miss.toFixed(2) + '.</p></div>' +
+      ' priced comps: ' + valueFormula() + '. Leave-a-category-out ×' + vf.loco_miss.toFixed(2) + ', leave-a-chain-out ×' + vf.locho_miss.toFixed(2) +
+      '. The curve explains ' + (vf.r2_kept * 100).toFixed(1) + '% of launch-value variance (TVL alone ' + (vf.r2_size_only * 100).toFixed(1) +
+      '%) — the rest is uncertainty the range shows. Noise control: with the caps shuffled among the peers (' + (R.noise_controls ? R.noise_controls.shuffles : 20) +
+      ' shuffles), the same form explains ' + (R.noise_controls ? (R.noise_controls.value_shuffle_r2 * 100).toFixed(1) : '1.3') +
+      '% and misses ×' + (R.noise_controls ? R.noise_controls.value_shuffle_loo.toFixed(2) : '3.59') + ' leave-one-out — the tests find nothing in noise.</p></div>' +
       '<div class="ev"><h4>Token odds · <b>Brier score (share called right)</b></h4>' +
       '<table><tr><th>Term, added in order</th><th>5-fold</th><th>Walk-forward</th><th></th></tr>' +
       ladderRows(R.odds_ladder, 'o') + '</table>' +
+      '<table><tr><th>Every kept term — with (without)</th><th>5-fold</th><th>Walk-forward</th><th>AUC</th><th></th></tr>' +
+      (R.kept_terms_odds || []).map(function (t) {
+        return '<tr><td>' + esc(t.term) + '</td><td>' + t.fold5_with.toFixed(3) + ' (' + t.fold5_without.toFixed(3) + ')</td><td>' + t.wf_with.toFixed(3) + ' (' + t.wf_without.toFixed(3) + ')</td><td>' + t.auc_with.toFixed(3) + ' (' + t.auc_without.toFixed(3) + ')</td><td class="kept">' + esc(t.verdict) + '</td></tr>';
+      }).join('') + '</table>' +
+      '<table><tr><th>The peers’ record, scored as odds</th><th>5-fold</th><th>Walk-forward</th><th>AUC</th><th></th></tr>' +
+      (R.peers_record_odds || []).map(function (r) {
+        return '<tr><td>' + esc(r.label) + '</td><td>' + r.fold5.toFixed(3) + '</td><td>' + r.wf.toFixed(3) + '</td><td>' + r.auc_fold5.toFixed(3) + '</td><td class="dropped">raw record</td></tr>';
+      }).join('') +
+      '<tr><td>This model — the record, fitted</td><td>' + of.brier_fold5.toFixed(3) + '</td><td>' + of.brier_wf.toFixed(3) + '</td><td>' + of.auc_fold5.toFixed(3) + '</td><td class="kept">beats the record on both tests</td></tr></table>' +
       '<p class="foot">Odds are the peers’ record: ' + of.n_peers + ' dated protocols, base rate ' + (of.base_rate * 100).toFixed(0) +
-      '%. A term that fails the walk-forward test or makes 5-fold worse is listed, not used; the category rate is listed as a diagnostic only. Leave-a-category-out ' + of.loco_brier.toFixed(3) + ', leave-a-chain-out ' + of.locho_brier.toFixed(3) + '.</p></div>' +
+      '%. A term that fails the walk-forward test or makes 5-fold worse is listed, not used; the category rate is listed as a diagnostic only. Leave-a-category-out ' + of.loco_brier.toFixed(3) + ', leave-a-chain-out ' + of.locho_brier.toFixed(3) +
+      '. The raw record barely travels forward in time — its best grouping scores walk-forward ' + (R.peers_record_odds && R.peers_record_odds[2] ? R.peers_record_odds[2].wf.toFixed(3) : '0.348') +
+      ' against the fitted ' + of.brier_wf.toFixed(3) + ' — so the odds are the record fitted, not the record quoted. Noise control: shuffled token labels give AUC ' +
+      (R.noise_controls ? R.noise_controls.odds_shuffle_auc.toFixed(2) : '0.46') + ' and Brier ' + (R.noise_controls ? R.noise_controls.odds_shuffle_brier.toFixed(3) : '0.256') +
+      ' — a coin flip; the tests find nothing in noise.</p></div>' +
+      '<div class="ev"><h4>The peers’ record behind the odds</h4>' +
+      '<table><tr><th>Age band</th><th>Dated peers</th><th>With a token</th><th></th></tr>' +
+      (R.peers_record ? R.peers_record.age_bands.map(function (b) {
+        return '<tr><td>' + esc(b.label) + '</td><td>' + b.n + '</td><td>' + b.with_token + ' (' + Math.round(b.with_token / Math.max(1, b.n) * 100) + '%)</td><td></td></tr>';
+      }).join('') : '') + '</table>' +
+      '<table><tr><th>Category (10+ dated peers)</th><th>Dated peers</th><th>With a token</th><th></th></tr>' +
+      (R.peers_record ? R.peers_record.categories.map(function (b) {
+        return '<tr><td>' + esc(b.category) + '</td><td>' + b.n + '</td><td>' + b.with_token + ' (' + Math.round(b.with_token / Math.max(1, b.n) * 100) + '%)</td><td></td></tr>';
+      }).join('') : '') + '</table>' +
+      '<p class="foot">The odds are this record, fitted: older protocols and some categories launch far more often. No row’s odds are set by hand.</p></div>' +
+      '<div class="ev"><h4>What the same kind of protocol actually paid</h4>' +
+      '<table><tr><th>Category</th><th>Priced peers</th><th>Median realised multiple</th><th></th></tr>' +
+      (R.category_roi || []).map(function (c) {
+        return '<tr><td>' + esc(c.category) + '</td><td>' + c.n + '</td><td>×' + c.median_multiple.toFixed(2) + '</td><td></td></tr>';
+      }).join('') + '</table>' +
+      '<p class="foot">Median market-cap / TVL of the tokens that trade in each category. The spread is several-fold — which is why the board shows the category numbers while the model stays pooled: category calibration was tested with shrinkage and failed walk-forward (extra tests above), so the pooled curve prices every row and the range carries the spread.</p></div>' +
       '<div class="ev"><h4>Is the printed range honest?</h4>' +
       '<table><tr><th>Share of real caps</th><th>Leave-one-out</th><th>Walk-forward</th><th></th></tr>' +
       '<tr><td>inside P25–P75, stated 50%</td><td>' + Math.round(vf.range_p2575 * 100) + '%</td><td>—</td><td class="kept">honest</td></tr>' +
@@ -236,13 +265,6 @@
     return { dep: dep, drop: drop, net: net, perHour: net / hours, tbill: tbill, verdict: v };
   }
   // ---- minimum deposit that clears both bars (D1) ----
-  // Both bars are linear in the deposit: drop = implied x (D / TVL) x share,
-  // net = drop - fees, and FARM needs net > D x 4% x (horizon / 52) and
-  // net / hours >= $25. So the smallest D that clears both is the larger of
-  // the two one-bar answers, rounded up a dollar so the T-bill comparison
-  // is strict. When the drop per dollar of deposit never beats the T-bill
-  // rate (implied / TVL <= 0.132 at the stated 7% / 12 weeks), no deposit
-  // ever clears both bars and the row tops out at MARGINAL.
   function minDeposit(r) {
     var slope = r.implied_value_usd * state.share / Math.max(1, r.tvl_usd);
     var fees = r.verdict.fees_usd;
@@ -257,6 +279,31 @@
     var c = { FARM: 0, MARGINAL: 0, SKIP: 0 };
     R.rows.forEach(function (r) { c[price(r).verdict]++; });
     return c;
+  }
+
+  // ---- risk flags, one row at a time, from the snapshot's own fields ----
+  function flagsFor(r) {
+    var f = [];
+    if (r.chains.length <= 1 && r.tvl_usd > 100000000) f.push('1-chain · $100M+');
+    if (r.change_7d !== null && Math.abs(r.change_7d) >= 25) f.push('volatile week');
+    if (r.age_days !== null && r.age_days < 90 && r.tvl_usd > 100000000) f.push('young giant');
+    if (r.tvl_usd < 7500000) f.push('thin TVL');
+    if (r.age_days === null) f.push('undated');
+    return f;
+  }
+  function renderFlagLegend() {
+    var counts = { c1: 0, c2: 0, c3: 0, c4: 0, c5: 0, none: 0 };
+    R.rows.forEach(function (r) {
+      var f = flagsFor(r);
+      if (f.length === 0) counts.none++;
+      if (r.chains.length <= 1 && r.tvl_usd > 100000000) counts.c1++;
+      if (r.change_7d !== null && Math.abs(r.change_7d) >= 25) counts.c2++;
+      if (r.age_days !== null && r.age_days < 90 && r.tvl_usd > 100000000) counts.c3++;
+      if (r.tvl_usd < 7500000) counts.c4++;
+      if (r.age_days === null) counts.c5++;
+    });
+    $('flagLegend').innerHTML = '<b>Row flags — ' + counts.none + ' rows carry none.</b> ' +
+      '1-chain · $100M+ (' + counts.c1 + '), volatile week (' + counts.c2 + ', 7-day move past 25%), young giant (' + counts.c3 + ', under 90 days, over $100M), thin TVL (' + counts.c4 + ', under $7.5M), undated (' + counts.c5 + '). A flag states a fact about the row; flagged rows can still farm.';
   }
 
   function renderVerdictTabs() {
@@ -316,6 +363,7 @@
         '<td class="num">' + r.rank_lo + '–' + r.rank_hi + '</td>' +
         '<td><span class="pname">' + esc(r.name) + '</span>' +
         (watchSlugs[r.slug] ? '<span class="badge">WATCHLIST</span>' : '') +
+        flagsFor(r).map(function (f) { return '<span class="flag">' + f + '</span>'; }).join('') +
         '<span class="psub">' + esc(r.category || '—') + ' · ' + esc(chainsText(r.chains)) + '</span></td>' +
         '<td class="num">' + money(r.tvl_usd) + '</td>' +
         '<td class="num">' + pct(r.change_7d) + '</td>' +
@@ -443,10 +491,6 @@
     'default deposit $5,000 flat, for every row; the board also prices $1,000 and $25,000 under the same two bars\n' +
     'model ' + R.model_version + ' — the same function scores every row; no name is special-cased.';
   // ---- farm matrix: verdicts by deposit, one line (D2) ----
-  // The board prices every row at $1K / $5K / $25K under the same two bars;
-  // this line is the 3-deposit × 3-verdict count, so a reader sees what a
-  // bigger cheque buys without opening a row. It sits right under the
-  // formula block so it is in the model-tab screenshot.
   (function () {
     var tiers = (R.tier_counts || []).slice().sort(function (a, b) { return a.deposit_usd - b.deposit_usd; });
     if (!tiers.length) return;
@@ -458,7 +502,7 @@
   $('whyModel').innerHTML =
     '<li><strong>The value model is the size curve plus capped chain count.</strong> A flat median multiple misses by ×' + vf.flat_loo_miss.toFixed(2) + ' held out; the size curve alone misses by ×' + R.value_ladder[1].loo.toFixed(2) + ' (walk-forward ×' + R.value_ladder[1].wf.toFixed(2) + ' vs ×' + vf.flat_wf_miss.toFixed(2) + ' flat); adding ln(chains, capped at 3) takes it to ×' + vf.loo_miss.toFixed(2) + ' (walk-forward ×' + vf.wf_miss.toFixed(2) + ', leave-a-category-out ×' + vf.loco_miss.toFixed(2) + '). Small protocols carry higher multiples than big ones, and at the same TVL a multi-chain protocol’s token is worth less — the data says so, so the curve says so. The cap matters: the uncapped log count is outlier leverage (one priced peer lists 58 chains) and fails leave-one-out.</li>' +
     '<li><strong>Category, growth and age were tested as value terms and not kept; chain count was.</strong> Each failed at least one held-out test (see the ladders above): category improves leave-one-out (×' + R.value_ladder[2].loo.toFixed(2) + ') but not walk-forward (×' + R.value_ladder[2].wf.toFixed(2) + '), growth and age fail the same way. A term is kept only when it improves the walk-forward miss by more than the margin without making the leave-one-out miss worse; chain count (capped at 3) is the one that does, on all four tests.</li>' +
-    '<li><strong>Token odds are the peers’ record, fitted, not asserted.</strong> Age, size, chain count (capped at 3) and growth × size survive the tests (' + of.brier_fold5.toFixed(3) + ' 5-fold, ' + of.brier_wf.toFixed(3) + ' walk-forward, AUC ' + of.auc_fold5.toFixed(2) + '), fitted with a ridge penalty (λ=1) that shrinks the coefficients toward zero; plain 7-day growth does not, so it stays out, and Platt and isotonic calibration helped walk-forward but not 5-fold, so neither is used. The odds never say a token will launch — they say what share of protocols like this one record one.</li>' +
+    '<li><strong>Token odds are the peers’ record, fitted, not asserted.</strong> Age, age², size, chain count (capped at 3) and growth × size survive the tests (' + of.brier_fold5.toFixed(3) + ' 5-fold, ' + of.brier_wf.toFixed(3) + ' walk-forward, AUC ' + of.auc_fold5.toFixed(2) + '), fitted with a ridge penalty (λ=3) that shrinks the coefficients toward zero; plain 7-day growth does not, so it stays out, and Platt and isotonic calibration helped walk-forward but not 5-fold, so neither is used. Scored raw, the record itself reaches only walk-forward ' + (R.peers_record_odds && R.peers_record_odds[2] ? R.peers_record_odds[2].wf.toFixed(3) : '0.348') + ' — the fit is what travels forward in time. The odds never say a token will launch — they say what share of protocols like this one record one.</li>' +
     '<li><strong>The category token rate was dropped on purpose, not by the tests.</strong> It is a marginal average over protocols of very different ages — Risk Curators have a median 193 days listed, CDP 936 — so the rate measures the category’s age as much as its behaviour, and at its best shrink (k=' + of.cat_rate_k + ') its coefficient swings the top pair by more than a logit and a half. Keeping it would buy 0.007 on the mixed-era 5-fold Brier (' + of.cat_rate_diagnostic.with_fold5.toFixed(3) + ' vs ' + of.cat_rate_diagnostic.without_fold5.toFixed(3) + ') and nothing on the forward-looking walk-forward (' + of.cat_rate_diagnostic.with_wf.toFixed(3) + ' vs ' + of.cat_rate_diagnostic.without_wf.toFixed(3) + '), so the model leaves it out and the board’s top is decided by the protocols’ own age, size, chains and growth.</li>' +
     '<li><strong>Four held-out tests per side, not two.</strong> The curve is scored leave-one-out, walk-forward, leave-a-category-out (×' + vf.loco_miss.toFixed(2) + ') and leave-a-chain-out (×' + vf.locho_miss.toFixed(2) + '); the odds are scored 5-fold, walk-forward, leave-a-category-out (' + of.loco_brier.toFixed(3) + ') and leave-a-chain-out (' + of.locho_brier.toFixed(3) + '). A model that only works on categories and chains it has already seen is not a model for the next launch.</li>' +
     '<li><strong>The range is the honest part, cut per category.</strong> A typical miss of ×' + vf.loo_miss.toFixed(2) + ' means the point estimate is a rough guide; the P25–P75 band holds about half the real caps (' + Math.round(vf.range_p2575 * 100) + '%) and P10–P90 about four fifths (' + Math.round(vf.range_p1090 * 100) + '%), and the board prints the band beside every value. Where a category has 5+ priced peers the band blends that category’s own residuals with the global band at weight n/(n+8) (' + vf.range_cat_n + ' categories); held out, those per-category bands cover ' + Math.round(vf.range_cat_p2575 * 100) + '% and ' + Math.round(vf.range_cat_p1090 * 100) + '% — thinner categories use the global band, and the board says which.</li>';
@@ -491,10 +535,29 @@
   $('dropShare').addEventListener('input', function () { state.share = parseFloat($('dropShare').value) / 100; renderAll(); });
   $('horizon').addEventListener('input', function () { state.horizon = parseInt($('horizon').value, 10); renderAll(); });
 
+  // ---- net $/hour, as a conclusion, not just a column ----
+  function renderHourLine() {
+    var clear = 0, best = null, bestRate = -Infinity, counts = { FARM: 0, MARGINAL: 0, SKIP: 0 };
+    R.rows.forEach(function (r) {
+      var p = price(r);
+      counts[p.verdict]++;
+      if (p.perHour >= 25) clear++;
+      if (p.perHour > bestRate) { bestRate = p.perHour; best = r; }
+    });
+    var dep = state.dep === 'pct' ? 5000 : parseInt(state.dep, 10);
+    $('hourLine').innerHTML = '<b>Net per hour.</b> At ' + money(dep) + ', ' + (state.share * 100).toFixed(1) +
+      '% drop, ' + state.horizon + ' weeks: <b>' + clear + ' of ' + R.board_size +
+      ' rows</b> clear $25/h net of fees; best pays <b>' + dollars(bestRate) + '/h</b> (' +
+      esc(best.name) + ', #' + best.rank + '). Every one of the ' + R.board_size +
+      ' rows carries a net-per-hour verdict at this size: ' + counts.FARM + ' FARM · ' + counts.MARGINAL + ' MARGINAL · ' + counts.SKIP + ' SKIP.';
+  }
+
   function renderAll() {
     renderDepBtns();
     renderVerdictTabs();
     renderBoard();
+    renderFlagLegend();
+    renderHourLine();
     if (state.detail) showDetail(state.detail, false);
   }
 

@@ -14,6 +14,7 @@
     <p class="lede">Pre-token protocols, valued from their own record: curve fitted on the tokens that trade, odds on the peers' record, every plan costed vs a 4% T-bill and $25/h.</p>
     <div class="kpi" id="kpi"></div>
     <p class="tests" id="tests"></p>
+    <p class="tests" id="strip"></p>
     <div class="ledger" id="ledger"></div>
     <p class="checks" id="checks"></p>
   </div>
@@ -57,6 +58,7 @@
       <label class="slabel">Horizon <b id="horizonVal"></b><input id="horizon" type="range" min="4" max="26" step="1" value="12"></label>
     </div>
     <p class="count" id="count"></p>
+    <p class="count" id="hourLine"></p>
 
     <article class="detail" id="detail" hidden></article>
 
@@ -70,6 +72,7 @@
       </tr></thead>
       <tbody id="rows"></tbody>
     </table>
+    <p class="note" id="flagLegend"></p>
     <p class="note">Implied value = value if it launches &times; token odds. Value if it launches is the
       fitted curve: what tokens that already trade are worth at this TVL, read off 92 priced
       comps. Token odds are the peers' record: the share of dated protocols like this one that

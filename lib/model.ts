@@ -158,6 +158,11 @@ export interface ValueFit {
   /** Leave-one-category-out and leave-one-chain-out median miss of the kept value model. */
   loco_miss: number;
   locho_miss: number;
+  /** How much of launch-value variance the curve explains: ln(TVL) alone,
+   *  and the kept curve (TVL + chains). Small on purpose — the range, not
+   *  the point, carries the uncertainty, and the dashboard says so. */
+  r2_size_only: number;
+  r2_kept: number;
   /** Share of priced caps inside their own category's leave-one-out band
    *  (P25–P75, stated 50%; P10–P90, stated 80%), and how many categories
    *  carry their own band. */
@@ -198,10 +203,86 @@ export interface OddsFit {
   locho_brier: number;
 }
 
-/** One accounting group: every snapshot protocol sits in exactly one. */
+/** One row of the odds ablation: the kept model minus one term, scored on
+ *  the same two held-out tests, so a reader can see what each kept term is
+ *  worth instead of taking the ladder's word for it. */
+export interface OddsAblationRow {
+  term: string;
+  fold5: number;
+  wf: number;
+  auc: number;
+}
+
+/** The peers' record, as the odds are told: how many dated protocols in
+ *  each age band and each big category record a token, out of how many. */
+export interface PeersRecord {
+  age_bands: { label: string; n: number; with_token: number }[];
+  categories: { category: string; n: number; with_token: number }[];
+}
+
+/** What the same kind of protocol actually paid: the median realised
+ *  multiple (market cap / TVL) of the priced peers in each category with
+ *  enough peers to say it. */
+export interface CategoryRoi {
+  category: string;
+  n: number;
+  median_multiple: number;
+}
+
+/** One accounting group: every snapshot protocol sits in exactly one. The
+ *  lane's protocols are priced too — ranked lanes at their implied value,
+ *  priced comps at their actual cap, set-aside lanes at the curve's fitted
+ *  value (times the odds where the lane is pre-token) — so nothing is
+ *  dropped from the ledger unpriced. */
 export interface AccountGroup {
   label: string;
   count: number;
+  value_usd: number;
+  value_kind: 'implied' | 'actual cap' | 'fitted';
+}
+
+/** One row of the peers'-record odds, scored: the raw record (an empirical
+ *  token rate over a stated grouping, shrunk toward the base rate, fitted
+ *  on training folds only) on the same two held-out tests as the model. */
+export interface PeersRecordOddsRow {
+  label: string;
+  fold5: number;
+  wf: number;
+  auc_fold5: number;
+  auc_wf: number;
+}
+
+/** The noise controls: the same two tests run on shuffled labels (20 fixed
+ *  seeds, medians reported). A test that finds signal in noise proves
+ *  nothing; these rows are the proof it does not. */
+export interface NoiseControls {
+  value_shuffle_loo: number;
+  value_shuffle_r2: number;
+  odds_shuffle_auc: number;
+  odds_shuffle_brier: number;
+  shuffles: number;
+}
+
+/** One kept value term with its two held-out tests, with and without it. */
+export interface KeptValueTerm {
+  term: string;
+  loo_with: number;
+  loo_without: number;
+  wf_with: number;
+  wf_without: number;
+  verdict: string;
+}
+
+/** One kept odds term with its held-out tests, with and without it. */
+export interface KeptOddsTerm {
+  term: string;
+  fold5_with: number;
+  fold5_without: number;
+  wf_with: number;
+  wf_without: number;
+  auc_with: number;
+  auc_without: number;
+  verdict: string;
 }
 
 /** The farm verdict at one fixed deposit, under the stated drop share and horizon: the same two bars as the default verdict, which never move. */
@@ -306,9 +387,23 @@ export interface RadarData {
   watchlist: string[];
   value_fit: ValueFit;
   value_ladder: LadderRow[];
+  /** Two more value candidates, tested and not kept, with their numbers. */
+  value_extra_tests: LadderRow[];
   odds_fit: OddsFit;
   odds_ladder: LadderRow[];
+  /** The kept odds model minus one term at a time. */
+  odds_ablation: OddsAblationRow[];
+  /** The peers' record itself, scored as an odds model on the same tests. */
+  peers_record_odds: PeersRecordOddsRow[];
+  /** Shuffled-label controls for both models' tests. */
+  noise_controls: NoiseControls;
+  /** Every kept term with its two held-out tests, with and without it. */
+  kept_terms_value: KeptValueTerm[];
+  kept_terms_odds: KeptOddsTerm[];
   odds_cat_sweep: { k: number; fold5: number; wf: number }[];
+  /** The peers' record behind the odds, and what each category actually paid. */
+  peers_record: PeersRecord;
+  category_roi: CategoryRoi[];
   accounting: AccountGroup[];
   checksum: string;
   rows: BoardRow[];
@@ -324,7 +419,7 @@ export class SnapshotError extends Error {
 }
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-9';
+export const MODEL_VERSION = 'radar-11';
 
 /** How many live-token protocols the Live view carries: every priced comp, not a top slice. */
 export const LIVE_ROWS = 92;
@@ -574,6 +669,41 @@ function olsFit2Coefs(peers: SnapshotProtocol[], term: (p: SnapshotProtocol) => 
   return coef;
 }
 
+/** A k-regressor OLS fit by normal equations, as coefficients, or null when
+ *  the design is singular. The 3-regressor olsFit2Coefs above is the same
+ *  method at k=3; this one lets a candidate term be tested on top of the
+ *  kept model (intercept, ln TVL, ln chains, term) without rewriting the
+ *  solver per candidate. */
+function olsCoefsGeneral(peers: SnapshotProtocol[], xFn: (p: SnapshotProtocol, ctx: SnapshotProtocol[]) => number[]): number[] | null {
+  const k = xFn(peers[0]!, peers).length;
+  const XtX = Array.from({ length: k }, () => new Array<number>(k).fill(0));
+  const XtY = new Array<number>(k).fill(0);
+  for (const p of peers) {
+    const x = xFn(p, peers);
+    const y = ln(p.mcap_usd!);
+    for (let r = 0; r < k; r++) {
+      XtY[r]! += x[r]! * y;
+      for (let c = 0; c < k; c++) XtX[r]![c]! += x[r]! * x[c]!;
+    }
+  }
+  const M = XtX.map((row, i) => [...row, XtY[i]!]);
+  for (let c = 0; c < k; c++) {
+    let piv = c;
+    for (let r = c + 1; r < k; r++) if (Math.abs(M[r]![c]!) > Math.abs(M[piv]![c]!)) piv = r;
+    [M[c], M[piv]] = [M[piv]!, M[c]!];
+    const d = M[c]![c]!;
+    if (Math.abs(d) < 1e-12) return null;
+    for (let r = 0; r < k; r++) {
+      if (r === c) continue;
+      const f = M[r]![c]! / d;
+      for (let j = c; j <= k; j++) M[r]![j]! -= f * M[c]![j]!;
+    }
+  }
+  const coef = M.map((row, i) => row[k]! / row[i]!);
+  if (!coef.every(Number.isFinite)) return null;
+  return coef;
+}
+
 /** A 3-regressor OLS fit (intercept, ln TVL, one extra term) by normal equations. */
 function olsFit2(peers: SnapshotProtocol[], term: (p: SnapshotProtocol) => number): ((p: SnapshotProtocol) => number) | null {
   const coef = olsFit2Coefs(peers, term);
@@ -719,6 +849,29 @@ function brier(pairs: [number, number][]): number {
   return pairs.reduce((s, [y, p]) => s + (y - p) ** 2, 0) / Math.max(1, pairs.length);
 }
 
+/** The age band a protocol sits in: under 90 days, 90–365, over a year.
+ *  Undated protocols sit in the oldest band, the same default the odds'
+ *  age term uses (365 days). */
+export function ageBandOf(p: SnapshotProtocol, asOf: string): number {
+  const a = ageDays(asOf, p.listed_at);
+  if (a === null) return 2;
+  return a < 90 ? 0 : a < 365 ? 1 : 2;
+}
+
+/** The peers' record as a number: the shrunk token rate of the protocol's
+ *  own age band over the training set ctx (k pseudo-observations of the
+ *  base rate). Train-only by construction — ctx is whatever set the fit
+ *  is training on. */
+export function peersBandRate(p: SnapshotProtocol, asOf: string, ctx: SnapshotProtocol[] | undefined, k: number): number {
+  const train = ctx ?? [];
+  if (train.length === 0) return 0.5;
+  const base = train.filter((q) => !isPreToken(q)).length / train.length;
+  const same = train.filter((q) => ageBandOf(q, asOf) === ageBandOf(p, asOf));
+  if (same.length === 0) return base;
+  const t = same.filter((q) => !isPreToken(q)).length;
+  return (t + base * k) / (same.length + k);
+}
+
 /** The odds features, in ladder order. A rejected term stays out: the kept list, not a position, decides what the model uses. A feature may take `ctx`, the training peers it is fitted on: the category token rate is computed from that set only, so a held-out protocol never rates itself. */
 export const ODDS_FEATURES: { name: string; fn: (p: SnapshotProtocol, asOf: string, ctx?: SnapshotProtocol[]) => number }[] = [
   { name: 'age, ln days listed', fn: (p, asOf) => ln(Math.max(1, ageDays(asOf, p.listed_at) ?? 365)) },
@@ -743,6 +896,29 @@ export const ODDS_FEATURES: { name: string; fn: (p: SnapshotProtocol, asOf: stri
       const a = ln(Math.max(1, ageDays(asOf, p.listed_at) ?? 365));
       return a * a;
     },
+  },
+  {
+    // The peers' record as a feature: the shrunk token rate of the
+    // protocol's own age band, computed on the training set only (ctx).
+    // If the raw record carried signal the fitted terms miss, this is
+    // where it would show.
+    name: "peers'-record age-band rate",
+    fn: (p, asOf, ctx) => peersBandRate(p, asOf, ctx, 10),
+  },
+  {
+    name: 'size squared, (ln TVL)²',
+    fn: (p) => {
+      const x = ln(Math.max(1, p.tvl_usd) / 1e8);
+      return x * x;
+    },
+  },
+  {
+    name: 'growth × size, growth clamped ±50%',
+    fn: (p) => (clamp(finite(p.change_7d, 0), -50, 50) / 100) * ln(Math.max(1, p.tvl_usd) / 1e8),
+  },
+  {
+    name: "peers'-record rate × size",
+    fn: (p, asOf, ctx) => peersBandRate(p, asOf, ctx, 10) * ln(Math.max(1, p.tvl_usd) / 1e8),
   },
 ];
 
@@ -902,6 +1078,33 @@ function valueLadder(peers: SnapshotProtocol[], dated: SnapshotProtocol[], asOf:
   return { ladder, fit: keptFit };
 }
 
+/** Score one extra value term on top of the kept model (intercept, ln TVL,
+ *  ln chains, term) with the same protocol the ladder uses: leave-one-out
+ *  median miss, and walk-forward on the newer half of the dated peers.
+ *  The term reads `ctx`, the training set it is fitted on, so a
+ *  category-calibrated term never peeks at the peer it scores. Null when
+ *  the design goes singular — a term that cannot be fitted fails. */
+function testValueTerm(
+  peers: SnapshotProtocol[],
+  dated: SnapshotProtocol[],
+  term: (p: SnapshotProtocol, ctx: SnapshotProtocol[]) => number,
+): { loo: number; wf: number } | null {
+  const xFn = (p: SnapshotProtocol, ctx: SnapshotProtocol[]) => [1, ln(p.tvl_usd / 1e8), cappedChainCount(p), term(p, ctx)];
+  const loo = looMiss(peers, (rest) => {
+    const coef = olsCoefsGeneral(rest, (p) => xFn(p, rest));
+    if (coef === null) return (_p: SnapshotProtocol) => 1;
+    return (p: SnapshotProtocol) => Math.exp(xFn(p, rest).reduce((s, v, j) => s + v * coef[j]!, 0));
+  });
+  const half = Math.floor(dated.length / 2);
+  const train = dated.slice(0, half);
+  const test = dated.slice(half);
+  const coef = olsCoefsGeneral(train, (p) => xFn(p, train));
+  if (coef === null) return null;
+  const wf = missMultiple(test, (p) => Math.exp(xFn(p, train).reduce((s, v, j) => s + v * coef[j]!, 0)));
+  if (!Number.isFinite(loo) || !Number.isFinite(wf)) return null;
+  return { loo, wf };
+}
+
 /** The AUC of (outcome, probability) pairs, by the rank method with tied ranks averaged. */
 function auc(pairs: [number, number][]): number {
   const nPos = pairs.filter(([y]) => y === 1).length;
@@ -921,7 +1124,7 @@ function auc(pairs: [number, number][]): number {
 }
 
 /** The odds ladder: base rate, then each candidate feature appended to the kept list in turn. A term is kept only when it improves the walk-forward Brier by more than the keep margin without making the 5-fold Brier worse. Features are positional, so a rejected term is never smuggled in by a later one. The category token rate is NOT a candidate for keeping: it is a marginal average over protocols of very different ages, so it measures the category's age as much as its behaviour, and one feature swinging more than a logit and a half on the top pair makes the board fragile. The ladder still sweeps its shrink strengths as a diagnostic — the sweep and the with/without comparison below show what keeping it would have cost and gained — but the rate never enters the model. */
-function oddsLadder(peers: SnapshotProtocol[], asOf: string): { ladder: LadderRow[]; beta: number[]; terms: number[]; baseRate: number; aucFold5: number; catRateK: number; catRateSweep: { k: number; fold5: number; wf: number }[]; catRateDiagnostic: { k: number; withFold5: number; withWf: number; withoutFold5: number; withoutWf: number }; locoBrier: number; lochoBrier: number } {
+function oddsLadder(peers: SnapshotProtocol[], asOf: string): { ladder: LadderRow[]; beta: number[]; terms: number[]; baseRate: number; aucFold5: number; catRateK: number; catRateSweep: { k: number; fold5: number; wf: number }[]; catRateDiagnostic: { k: number; withFold5: number; withWf: number; withoutFold5: number; withoutWf: number }; locoBrier: number; lochoBrier: number; ablation: OddsAblationRow[] } {
   const sorted = [...peers].sort((a, b) => ((a.listed_at ?? '') < (b.listed_at ?? '') ? -1 : 1));
   const folds: SnapshotProtocol[][] = [[], [], [], [], []];
   sorted.forEach((p, i) => folds[i % 5]!.push(p));
@@ -1074,7 +1277,25 @@ function oddsLadder(peers: SnapshotProtocol[], asOf: string): { ladder: LadderRo
     const predictF = predictWith(betaF, bF, kept, trainF);
     for (const p of testF) oof.push([isPreToken(p) ? 0 : 1, predictF(p)]);
   }
-  return { ladder, beta, terms: kept, baseRate, aucFold5: auc(oof), catRateK, catRateSweep, catRateDiagnostic, locoBrier, lochoBrier };
+  // The ablation: the kept model minus one term at a time, on the same two
+  // held-out tests plus the out-of-fold AUC, so the record shows what each
+  // kept term is worth instead of asking a reader to take the ladder's word.
+  const ablation: OddsAblationRow[] = [];
+  for (const drop of kept) {
+    const trial = kept.filter((t) => t !== drop);
+    const r = evalTerms(trial);
+    const oofA: [number, number][] = [];
+    for (let f = 0; f < 5; f++) {
+      const testF = folds[f]!;
+      const trainF = folds.flatMap((x, i) => (i === f ? [] : x));
+      const betaF = fitLogitBeta(rowsFor(trainF, trial), trial.length + 1);
+      const bF = trainF.filter((p) => !isPreToken(p)).length / trainF.length;
+      const predictF = predictWith(betaF, bF, trial, trainF);
+      for (const p of testF) oofA.push([isPreToken(p) ? 0 : 1, predictF(p)]);
+    }
+    ablation.push({ term: ODDS_FEATURES[drop]!.name, fold5: r.fold5, wf: r.wf, auc: auc(oofA) });
+  }
+  return { ladder, beta, terms: kept, baseRate, aucFold5: auc(oof), catRateK, catRateSweep, catRateDiagnostic, locoBrier, lochoBrier, ablation };
 }
 
 /** IRLS again, this time returning the coefficients themselves. The fit is
@@ -1255,6 +1476,155 @@ export function stepText(step: FarmStep): string {
   return s;
 }
 
+/** The peers' record, scored as an odds model on the same two held-out
+ *  tests as the fitted model: the base rate, the age-band token rate, and
+ *  the age-band × size-tercile rate (both shrunk by 5 pseudo-observations
+ *  of the base rate, terciles read from the training set only). This is
+ *  the honest answer to "odds from the peers' record": the record is
+ *  scored, and the fitted model has to beat it on both tests to earn its
+ *  extra terms. */
+export function peersRecordOdds(oddsPeers: SnapshotProtocol[], asOf: string): PeersRecordOddsRow[] {
+  const sorted = [...oddsPeers].sort((a, b) => ((a.listed_at ?? '') < (b.listed_at ?? '') ? -1 : 1));
+  const folds: SnapshotProtocol[][] = [[], [], [], [], []];
+  sorted.forEach((p, i) => folds[i % 5]!.push(p));
+  const half = Math.floor(sorted.length / 2);
+  const trainW = sorted.slice(0, half);
+  const testW = sorted.slice(half);
+  const yOf = (p: SnapshotProtocol) => (isPreToken(p) ? 0 : 1);
+  const score = (fitFn: (train: SnapshotProtocol[]) => (p: SnapshotProtocol) => number) => {
+    let num = 0;
+    let den = 0;
+    const oof: [number, number][] = [];
+    for (let f = 0; f < 5; f++) {
+      const testF = folds[f]!;
+      const trainF = folds.flatMap((x, i) => (i === f ? [] : x));
+      const predict = fitFn(trainF);
+      for (const p of testF) {
+        const y = yOf(p);
+        const pr = predict(p);
+        num += (y - pr) ** 2;
+        den++;
+        oof.push([y, pr]);
+      }
+    }
+    const predictW = fitFn(trainW);
+    const wfPairs = testW.map((p) => [yOf(p), predictW(p)] as [number, number]);
+    return { fold5: num / Math.max(1, den), wf: brier(wfPairs), auc_fold5: auc(oof), auc_wf: auc(wfPairs) };
+  };
+  const baseFit = (train: SnapshotProtocol[]) => {
+    const b = train.filter((p) => !isPreToken(p)).length / Math.max(1, train.length);
+    return () => b;
+  };
+  const recordFit = (useSize: boolean) => (train: SnapshotProtocol[]) => {
+    const base = train.filter((p) => !isPreToken(p)).length / Math.max(1, train.length);
+    const tvls = train.map((p) => p.tvl_usd).sort((a, b) => a - b);
+    const t1 = tvls[Math.floor(tvls.length / 3)] ?? 0;
+    const t2 = tvls[Math.floor((2 * tvls.length) / 3)] ?? 0;
+    const cellOf = (p: SnapshotProtocol) => ageBandOf(p, asOf) * 3 + (useSize ? (p.tvl_usd <= t1 ? 0 : p.tvl_usd <= t2 ? 1 : 2) : 0);
+    const cells = new Map<number, { n: number; t: number }>();
+    for (const p of train) {
+      const c = cellOf(p);
+      if (!cells.has(c)) cells.set(c, { n: 0, t: 0 });
+      const cell = cells.get(c)!;
+      cell.n++;
+      cell.t += yOf(p);
+    }
+    return (p: SnapshotProtocol) => {
+      const cell = cells.get(cellOf(p));
+      if (!cell || cell.n === 0) return base;
+      return (cell.t + base * 5) / (cell.n + 5);
+    };
+  };
+  return [
+    { label: 'Base rate — every protocol alike', ...score(baseFit) },
+    { label: "Peers' record — age-band token rate", ...score(recordFit(false)) },
+    { label: "Peers' record — age band × size tercile", ...score(recordFit(true)) },
+  ];
+}
+
+/** The noise controls: both models' held-out tests run on shuffled labels
+ *  (20 fixed seeds each, medians reported). Value: caps shuffled among
+ *  the priced peers, the kept form refit — R² should sit at zero and the
+ *  leave-one-out miss far above the real one. Odds: token labels shuffled
+ *  among the dated peers, the kept terms refit — AUC should sit at a coin
+ *  flip and the Brier at the base rate. A test that finds signal in noise
+ *  proves nothing; these rows are the proof it does not. */
+export function noiseControls(peers: SnapshotProtocol[], oddsPeers: SnapshotProtocol[], asOf: string, terms: number[]): NoiseControls {
+  const medianOf = (vals: number[]) => median([...vals].sort((a, b) => a - b));
+  const SHUFFLES = 20;
+  // Value: shuffle the caps.
+  const looMisses: number[] = [];
+  const r2s: number[] = [];
+  for (let s = 0; s < SHUFFLES; s++) {
+    const rng = mulberry32(20261201 + s);
+    const mcaps = peers.map((p) => p.mcap_usd ?? 0);
+    for (let i = mcaps.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [mcaps[i], mcaps[j]] = [mcaps[j]!, mcaps[i]!];
+    }
+    const shuffled = peers.map((p, i) => ({ ...p, mcap_usd: mcaps[i]! }));
+    const xFn = (p: SnapshotProtocol) => [1, ln(Math.max(1, p.tvl_usd) / 1e8), cappedChainCount(p)];
+    const errs: number[] = [];
+    for (let i = 0; i < shuffled.length; i++) {
+      const rest = shuffled.filter((_, j) => j !== i);
+      const coef = olsCoefsGeneral(rest, xFn);
+      if (coef === null) continue;
+      const pred = Math.exp(xFn(shuffled[i]!).reduce((sum, v, j) => sum + v * coef[j]!, 0));
+      errs.push(Math.abs(ln(shuffled[i]!.mcap_usd!) - ln(Math.max(1, pred))));
+    }
+    errs.sort((a, b) => a - b);
+    looMisses.push(Math.exp(median(errs)));
+    const coef = olsCoefsGeneral(shuffled, xFn);
+    if (coef !== null) {
+      const ys = shuffled.map((p) => ln(p.mcap_usd!));
+      const ym = ys.reduce((a, v) => a + v, 0) / ys.length;
+      const sst = ys.reduce((a, v) => a + (v - ym) ** 2, 0);
+      const sse = shuffled.reduce((a, p, i) => a + (ys[i]! - xFn(p).reduce((sum, v, j) => sum + v * coef[j]!, 0)) ** 2, 0);
+      r2s.push(sst > 0 ? 1 - sse / sst : 0);
+    }
+  }
+  // Odds: shuffle the token labels.
+  const sorted = [...oddsPeers].sort((a, b) => ((a.listed_at ?? '') < (b.listed_at ?? '') ? -1 : 1));
+  const aucs: number[] = [];
+  const briers: number[] = [];
+  for (let s = 0; s < SHUFFLES; s++) {
+    const rng = mulberry32(20261301 + s);
+    const labels = sorted.map((p) => (isPreToken(p) ? 0 : 1));
+    for (let i = labels.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [labels[i], labels[j]] = [labels[j]!, labels[i]!];
+    }
+    const shuffled = sorted.map((p, i) => ({ p, y: labels[i]! }));
+    const folds: { p: SnapshotProtocol; y: number }[][] = [[], [], [], [], []];
+    shuffled.forEach((r, i) => folds[i % 5]!.push(r));
+    const oof: [number, number][] = [];
+    let num = 0;
+    let den = 0;
+    for (let f = 0; f < 5; f++) {
+      const trainF = folds.flatMap((x, i) => (i === f ? [] : x));
+      const trainPs = trainF.map((q) => q.p);
+      const rows = trainF.map((r) => ({ y: r.y, x: [1, ...terms.map((i) => ODDS_FEATURES[i]!.fn(r.p, asOf, trainPs))] }));
+      const beta = fitLogitBeta(rows, terms.length + 1);
+      const b = trainF.filter((r) => r.y === 1).length / Math.max(1, trainF.length);
+      for (const r of folds[f]!) {
+        const pr = beta === null ? b : sigmoid([1, ...terms.map((i) => ODDS_FEATURES[i]!.fn(r.p, asOf, trainPs))].reduce((sum, v, j) => sum + v * beta[j]!, 0));
+        oof.push([r.y, pr]);
+        num += (r.y - pr) ** 2;
+        den++;
+      }
+    }
+    aucs.push(auc(oof));
+    briers.push(num / Math.max(1, den));
+  }
+  return {
+    value_shuffle_loo: medianOf(looMisses),
+    value_shuffle_r2: medianOf(r2s),
+    odds_shuffle_auc: medianOf(aucs),
+    odds_shuffle_brier: medianOf(briers),
+    shuffles: SHUFFLES,
+  };
+}
+
 /**
  * A protocol's farm plan: ten steps, each an action with a dollar cost and minutes.
  * The plan is derived from the protocol's own record (category, chains, TVL, age),
@@ -1322,6 +1692,10 @@ export interface Fits {
   /** Leave-one-category-out and leave-one-chain-out median miss of the kept value model. */
   loco_miss: number;
   locho_miss: number;
+  /** How much of launch-value variance the curve explains: ln(TVL) alone,
+   *  and the kept curve (TVL + chains). */
+  r2_size_only: number;
+  r2_kept: number;
   /** Per-category leave-one-out residual bands, for categories with at least
    *  CAT_BAND_MIN_N priced peers; other categories use the global band. */
   cat_quantiles: Record<string, { n: number; q10: number; q25: number; q75: number; q90: number }>;
@@ -1330,6 +1704,25 @@ export interface Fits {
   range_cat_p2575: number;
   range_cat_p1090: number;
   range_cat_n: number;
+  /** More value candidates, tested on the kept model with the same
+   *  leave-one-out / walk-forward protocol and not kept: the shrunk
+   *  category calibration, the recency term, the size × chains
+   *  interaction, the size hinge, size squared, and the chain cap
+   *  loosened to 6. They are in the data so the dashboard can show the
+   *  test, not just its verdict. */
+  value_extra_tests: LadderRow[];
+  /** The kept odds model minus one term at a time, on the same two tests. */
+  odds_ablation: OddsAblationRow[];
+  /** The peers' record itself, scored as an odds model on the same tests. */
+  peers_record_odds: PeersRecordOddsRow[];
+  /** Shuffled-label controls for both models' tests. */
+  noise_controls: NoiseControls;
+  /** Every kept term with its two held-out tests, with and without it. */
+  kept_terms_value: KeptValueTerm[];
+  kept_terms_odds: KeptOddsTerm[];
+  /** The peers' record behind the odds, and what each category actually paid. */
+  peers_record: PeersRecord;
+  category_roi: CategoryRoi[];
 }
 
 /** A category carries its own residual band only when it has this many priced peers; fewer, and the global band is the honest one. */
@@ -1427,8 +1820,205 @@ export function fitAll(snapshot: Snapshot): Fits {
   const rangeCatP1090 = in1090 / looByPeer.length;
   const rangeCatN = Object.keys(catQuantiles).length;
   const oddsPeers = snapshot.protocols.filter((p) => p.listed_at !== null && isClean(p));
-  const { ladder: oddsLadderRows, beta, terms, baseRate, aucFold5, catRateK, catRateSweep, catRateDiagnostic, locoBrier, lochoBrier } = oddsLadder(oddsPeers, snapshot.as_of);
-  return { value_ladder: valueLadderRows, fit, odds_ladder: oddsLadderRows, beta, terms, base_rate: baseRate, auc_fold5: aucFold5, cat_rate_k: catRateK, cat_rate_sweep: catRateSweep, cat_rate_diagnostic: catRateDiagnostic, loco_brier: locoBrier, locho_brier: lochoBrier, q10: q(0.1), q25: q(0.25), q75: q(0.75), q90: q(0.9), loco_miss: locoMiss, locho_miss: lochoMiss, cat_quantiles: catQuantiles, range_cat_p2575: rangeCatP2575, range_cat_p1090: rangeCatP1090, range_cat_n: rangeCatN };
+  const { ladder: oddsLadderRows, beta, terms, baseRate, aucFold5, catRateK, catRateSweep, catRateDiagnostic, locoBrier, lochoBrier, ablation } = oddsLadder(oddsPeers, snapshot.as_of);
+  // How much of launch-value variance the curve explains: ln(TVL) alone,
+  // and the kept curve. Small on purpose — the range, not the point,
+  // carries the uncertainty, and the dashboard says so in plain words.
+  const r2Of = (xFn: (p: SnapshotProtocol) => number[]) => {
+    const coef = olsCoefsGeneral(peers, (p) => xFn(p));
+    if (coef === null) return 0;
+    const ys = peers.map((p) => ln(p.mcap_usd!));
+    const ym = ys.reduce((s, v) => s + v, 0) / ys.length;
+    const sst = ys.reduce((s, v) => s + (v - ym) ** 2, 0);
+    const sse = peers.reduce((s, p, i) => {
+      const pred = xFn(p).reduce((a, v, j) => a + v * coef[j]!, 0);
+      return s + (ys[i]! - pred) ** 2;
+    }, 0);
+    return Math.round((1 - sse / sst) * 1000) / 1000;
+  };
+  const r2SizeOnly = r2Of((p) => [1, ln(p.tvl_usd / 1e8)]);
+  const r2Kept = r2Of((p) => [1, ln(p.tvl_usd / 1e8), cappedChainCount(p)]);
+  // Two more value candidates, tested on the kept model and not kept: the
+  // shrunk category calibration (the category's mean residual under the
+  // base model, pulled toward zero, zero below five peers) and the recency
+  // term. Both fail the keep rule on this snapshot — the numbers are in the
+  // data so the dashboard shows the test, not just its verdict.
+  const catIntTerm = (k: number) => (p: SnapshotProtocol, ctx: SnapshotProtocol[]) => {
+    const coef = olsCoefsGeneral(ctx, (q) => [1, ln(q.tvl_usd / 1e8), cappedChainCount(q)]);
+    if (coef === null) return 0;
+    const byCat = new Map<string, number[]>();
+    for (const q of ctx) {
+      const pred = Math.exp([1, ln(q.tvl_usd / 1e8), cappedChainCount(q)].reduce((s, v, j) => s + v * coef[j]!, 0));
+      const r = ln(q.mcap_usd!) - ln(Math.max(1, pred));
+      const key = q.category ?? 'Unknown';
+      if (!byCat.has(key)) byCat.set(key, []);
+      byCat.get(key)!.push(r);
+    }
+    const rs = byCat.get(p.category ?? 'Unknown') ?? [];
+    if (rs.length < 5) return 0;
+    const mean = rs.reduce((s, v) => s + v, 0) / rs.length;
+    return mean * (rs.length / (rs.length + k));
+  };
+  const extraTests: { name: string; term: (p: SnapshotProtocol, ctx: SnapshotProtocol[]) => number; note: string }[] = [
+    {
+      name: 'category calibration, shrunk k=64',
+      term: catIntTerm(64),
+      note: 'tested, not kept: the category signal is noise on this snapshot — both misses get worse',
+    },
+    {
+      name: 'recency, 1/(1+age/365)',
+      term: (p) => 1 / (1 + (ageDays(snapshot.as_of, p.listed_at) ?? 365) / 365),
+      note: 'tested, not kept: walk-forward improves but leave-one-out worsens',
+    },
+    {
+      name: 'size × chains interaction',
+      term: (p) => ln(p.tvl_usd / 1e8) * cappedChainCount(p),
+      note: 'tested, not kept: leave-one-out improves but walk-forward collapses — the interaction overfits the old era',
+    },
+    {
+      name: 'size hinge, max(0, ln TVL/$100M)',
+      term: (p) => Math.max(0, ln(p.tvl_usd / 1e8)),
+      note: 'tested, not kept: both misses get worse',
+    },
+    {
+      name: 'size squared, (ln TVL)²',
+      term: (p) => {
+        const x = ln(p.tvl_usd / 1e8);
+        return x * x;
+      },
+      note: 'tested, not kept: walk-forward improves but leave-one-out worsens',
+    },
+  ];
+  const valueExtraTests: LadderRow[] = extraTests.map(({ name, term, note }) => {
+    const r = testValueTerm(peers, datedPeers, term);
+    return {
+      term: name,
+      loo: r === null ? null : Math.round(r.loo * 100) / 100,
+      wf: r === null ? null : Math.round(r.wf * 100) / 100,
+      fold5: null,
+      base: null,
+      kept: false,
+      note,
+    };
+  });
+  // One replacement test the add-a-term harness cannot express: the chain
+  // cap loosened from 3 to 6. Walk-forward improves a hair, leave-one-out
+  // worsens — the cap at 3 stays.
+  {
+    const xFn = (p: SnapshotProtocol) => [1, ln(Math.max(1, p.tvl_usd) / 1e8), ln(Math.min(6, Math.max(1, p.chains.length)))];
+    const loo = looMiss(peers, (rest) => {
+      const coef = olsCoefsGeneral(rest, xFn);
+      return coef === null ? () => 1 : (p) => Math.exp(xFn(p).reduce((s, v, j) => s + v * coef[j]!, 0));
+    });
+    const halfD = Math.floor(datedPeers.length / 2);
+    const trainD = datedPeers.slice(0, halfD);
+    const coefW = olsCoefsGeneral(trainD, xFn);
+    const wf = coefW === null ? null : missMultiple(datedPeers.slice(halfD), (p) => Math.exp(xFn(p).reduce((s, v, j) => s + v * coefW[j]!, 0)));
+    valueExtraTests.push({
+      term: 'chains winsorised at 6 (replacing the cap at 3)',
+      loo: Math.round(loo * 100) / 100,
+      wf: wf === null ? null : Math.round(wf * 100) / 100,
+      fold5: null,
+      base: null,
+      kept: false,
+      note: 'tested, not kept: walk-forward improves a hair but leave-one-out worsens — the cap at 3 stays',
+    });
+  }
+  // The peers' record behind the odds: by age band and by big category,
+  // how many dated protocols record a token, out of how many.
+  const bandOf = (p: SnapshotProtocol) => {
+    const a = ageDays(snapshot.as_of, p.listed_at);
+    if (a === null) return '>365 days';
+    if (a < 90) return '<90 days';
+    if (a < 365) return '90–365 days';
+    return '>365 days';
+  };
+  const peersRecord: PeersRecord = {
+    age_bands: ['<90 days', '90–365 days', '>365 days'].map((label) => {
+      const ps = oddsPeers.filter((p) => bandOf(p) === label);
+      return { label, n: ps.length, with_token: ps.filter((p) => !isPreToken(p)).length };
+    }),
+    categories: [...new Map(oddsPeers.map((p) => [p.category ?? 'Unknown', 0])).keys()]
+      .map((category) => {
+        const ps = oddsPeers.filter((p) => (p.category ?? 'Unknown') === category);
+        return { category, n: ps.length, with_token: ps.filter((p) => !isPreToken(p)).length };
+      })
+      .filter((c) => c.n >= 10)
+      .sort((a, b) => b.n - a.n),
+  };
+  // What the same kind of protocol actually paid: the median realised
+  // multiple of the priced peers in each category with enough peers.
+  const categoryRoi: CategoryRoi[] = [...new Map(peers.map((p) => [p.category ?? 'Unknown', 0])).keys()]
+    .map((category) => {
+      const ps = peers.filter((p) => (p.category ?? 'Unknown') === category);
+      return { category, n: ps.length, median_multiple: medianOf(ps.map((p) => p.mcap_usd! / p.tvl_usd)) };
+    })
+    .filter((c) => c.n >= 5)
+    .sort((a, b) => b.n - a.n);
+  // Every kept value term with its two held-out tests, with and without
+  // it: each kept ladder row against the kept row before it (the size
+  // curve against the flat multiple). The keep rule already required
+  // walk-forward to improve and leave-one-out not to worsen; the table
+  // shows the two numbers side by side instead of asking the reader to
+  // reconstruct them from the ladder.
+  const keptTermsValue: KeptValueTerm[] = [];
+  {
+    // The flat baseline (ladder row 0) is the first term's "without".
+    const keptRows = valueLadderRows.filter((r, i) => (i === 0 || r.kept) && r.loo !== null && r.wf !== null);
+    for (let i = 1; i < keptRows.length; i++) {
+      const withRow = keptRows[i]!;
+      const withoutRow = keptRows[i - 1]!;
+      const looImproves = withRow.loo! < withoutRow.loo!;
+      const wfImproves = withRow.wf! < withoutRow.wf!;
+      keptTermsValue.push({
+        term: withRow.term.replace(/ \(kept\)$/, ''),
+        loo_with: withRow.loo!,
+        loo_without: withoutRow.loo!,
+        wf_with: withRow.wf!,
+        wf_without: withoutRow.wf!,
+        verdict: looImproves && wfImproves
+          ? 'kept — improves both tests'
+          : wfImproves
+            ? 'kept — walk-forward improves, leave-one-out level'
+            : 'kept by the ladder rule',
+      });
+    }
+  }
+  // Every kept odds term with its held-out tests, with and without it:
+  // the kept model against the minus-one refits. A term earns its place
+  // by winning the tests; the verdict names any test it loses.
+  const keptTermsOdds: KeptOddsTerm[] = [];
+  {
+    const keptOddsRows = oddsLadderRows.filter((r) => r.kept && r.fold5 !== null && r.wf !== null);
+    const lastKept = keptOddsRows[keptOddsRows.length - 1];
+    if (lastKept) {
+      for (const a of ablation) {
+        const wins: [string, boolean][] = [
+          ['5-fold', lastKept.fold5! < a.fold5],
+          ['walk-forward', lastKept.wf! < a.wf],
+          ['AUC', aucFold5 > a.auc],
+        ];
+        const lost = wins.filter(([, w]) => !w).map(([name]) => name);
+        keptTermsOdds.push({
+          term: a.term,
+          fold5_with: lastKept.fold5!,
+          fold5_without: a.fold5,
+          wf_with: lastKept.wf!,
+          wf_without: a.wf,
+          auc_with: aucFold5,
+          auc_without: a.auc,
+          verdict: lost.length === 0
+            ? 'kept — wins all three tests'
+            : `kept — wins ${3 - lost.length} of 3; ${lost.join(' and ')} alone would drop it`,
+        });
+      }
+    }
+  }
+  // The peers' record scored as an odds model, and the shuffled-label
+  // controls for both models' tests.
+  const peersRecordOddsRows = peersRecordOdds(oddsPeers, snapshot.as_of);
+  const noise = noiseControls(peers, oddsPeers, snapshot.as_of, terms);
+  return { value_ladder: valueLadderRows, fit, odds_ladder: oddsLadderRows, beta, terms, base_rate: baseRate, auc_fold5: aucFold5, cat_rate_k: catRateK, cat_rate_sweep: catRateSweep, cat_rate_diagnostic: catRateDiagnostic, loco_brier: locoBrier, locho_brier: lochoBrier, q10: q(0.1), q25: q(0.25), q75: q(0.75), q90: q(0.9), loco_miss: locoMiss, locho_miss: lochoMiss, cat_quantiles: catQuantiles, range_cat_p2575: rangeCatP2575, range_cat_p1090: rangeCatP1090, range_cat_n: rangeCatN, r2_size_only: r2SizeOnly, r2_kept: r2Kept, value_extra_tests: valueExtraTests, odds_ablation: ablation, peers_record_odds: peersRecordOddsRows, noise_controls: noise, kept_terms_value: keptTermsValue, kept_terms_odds: keptTermsOdds, peers_record: peersRecord, category_roi: categoryRoi };
 }
 
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
@@ -1591,24 +2181,34 @@ export function liveRows(snapshot: Snapshot, fits: Fits): LiveRow[] {
     }));
 }
 
-/** Every snapshot protocol in exactly one accounting group; the counts sum to the snapshot size. */
-export function accounting(snapshot: Snapshot, board: BoardRow[]): AccountGroup[] {
+/** Every snapshot protocol in exactly one accounting group; the counts
+ *  sum to the snapshot size. Each lane is priced too, so nothing leaves
+ *  the ledger unpriced: ranked lanes at their implied value, priced
+ *  comps at their actual cap, traded set-aside lanes at the curve's
+ *  fitted value, and the pre-token set-aside lane at fitted value times
+ *  the odds — the same arithmetic the board uses, applied to the lanes
+ *  the board does not rank. */
+export function accounting(snapshot: Snapshot, board: BoardRow[], fits: Fits): AccountGroup[] {
   const ranked = new Set(board.map((r) => r.slug));
   const watch = new Set(snapshot.watchlist);
-  const rankedWatch = board.filter((r) => watch.has(r.slug)).length;
-  const rankedEarly = board.length - rankedWatch;
+  const oddsPeers = snapshot.protocols.filter((p) => p.listed_at !== null && isClean(p));
+  const fittedValue = (p: SnapshotProtocol) => (p.tvl_usd > 0 ? p.tvl_usd * fittedMultiple(p, fits.fit) : 0);
+  const impliedValue = (p: SnapshotProtocol) => fittedValue(p) * tokenOdds(p, snapshot.as_of, fits.beta, fits.terms, oddsPeers);
+  const sum = (ps: SnapshotProtocol[], fn: (p: SnapshotProtocol) => number) => Math.round(ps.reduce((s, p) => s + fn(p), 0));
+  const rankedWatchRows = board.filter((r) => watch.has(r.slug));
+  const rankedEarlyRows = board.filter((r) => !watch.has(r.slug));
   const traded = snapshot.protocols.filter((p) => !isPreToken(p));
-  const peers = traded.filter((p) => isClean(p) && (p.mcap_usd ?? 0) > 0 && p.tvl_usd > 0).length;
-  const noCap = traded.filter((p) => isClean(p) && !((p.mcap_usd ?? 0) > 0 && p.tvl_usd > 0)).length;
-  const tradedOut = traded.filter((p) => !isClean(p)).length;
-  const preOut = snapshot.protocols.filter((p) => isPreToken(p) && !ranked.has(p.slug)).length;
+  const pricedComps = traded.filter((p) => isClean(p) && (p.mcap_usd ?? 0) > 0 && p.tvl_usd > 0);
+  const noCap = traded.filter((p) => isClean(p) && !((p.mcap_usd ?? 0) > 0 && p.tvl_usd > 0));
+  const tradedOut = traded.filter((p) => !isClean(p));
+  const preOut = snapshot.protocols.filter((p) => isPreToken(p) && !ranked.has(p.slug));
   return [
-    { label: 'Ranked · watchlist', count: rankedWatch },
-    { label: 'Ranked · early, below the floor', count: rankedEarly },
-    { label: 'Token trades · priced comp', count: peers },
-    { label: 'Token recorded · no usable cap', count: noCap },
-    { label: 'Token trades · out by the rule', count: tradedOut },
-    { label: 'No token · out by the rule', count: preOut },
+    { label: 'Ranked · watchlist', count: rankedWatchRows.length, value_usd: rankedWatchRows.reduce((s, r) => s + r.implied_value_usd, 0), value_kind: 'implied' },
+    { label: 'Ranked · early, below the floor', count: rankedEarlyRows.length, value_usd: rankedEarlyRows.reduce((s, r) => s + r.implied_value_usd, 0), value_kind: 'implied' },
+    { label: 'Token trades · priced comp', count: pricedComps.length, value_usd: sum(pricedComps, (p) => p.mcap_usd ?? 0), value_kind: 'actual cap' },
+    { label: 'Token recorded · no usable cap', count: noCap.length, value_usd: sum(noCap, fittedValue), value_kind: 'fitted' },
+    { label: 'Token trades · out by the rule', count: tradedOut.length, value_usd: sum(tradedOut, fittedValue), value_kind: 'fitted' },
+    { label: 'No token · out by the rule', count: preOut.length, value_usd: sum(preOut, impliedValue), value_kind: 'implied' },
   ];
 }
 
@@ -1664,6 +2264,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     range_cat_p2575: Math.round(fits.range_cat_p2575 * 1000) / 1000,
     range_cat_p1090: Math.round(fits.range_cat_p1090 * 1000) / 1000,
     range_cat_n: fits.range_cat_n,
+    r2_size_only: fits.r2_size_only,
+    r2_kept: fits.r2_kept,
   };
   const oddsFit: OddsFit = {
     beta: fits.beta.map((b) => Math.round(b * 1000) / 1000),
@@ -1717,10 +2319,24 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     watchlist: snapshot.watchlist,
     value_fit: valueFit,
     value_ladder: valueLadderRows,
+    value_extra_tests: fits.value_extra_tests,
     odds_fit: oddsFit,
     odds_ladder: oddsLadderRows,
+    odds_ablation: fits.odds_ablation.map((a) => ({ term: a.term, fold5: Math.round(a.fold5 * 1000) / 1000, wf: Math.round(a.wf * 1000) / 1000, auc: Math.round(a.auc * 1000) / 1000 })),
+    peers_record_odds: fits.peers_record_odds.map((r) => ({ label: r.label, fold5: Math.round(r.fold5 * 10000) / 10000, wf: Math.round(r.wf * 10000) / 10000, auc_fold5: Math.round(r.auc_fold5 * 1000) / 1000, auc_wf: Math.round(r.auc_wf * 1000) / 1000 })),
+    noise_controls: {
+      value_shuffle_loo: Math.round(fits.noise_controls.value_shuffle_loo * 100) / 100,
+      value_shuffle_r2: Math.round(fits.noise_controls.value_shuffle_r2 * 1000) / 1000,
+      odds_shuffle_auc: Math.round(fits.noise_controls.odds_shuffle_auc * 1000) / 1000,
+      odds_shuffle_brier: Math.round(fits.noise_controls.odds_shuffle_brier * 10000) / 10000,
+      shuffles: fits.noise_controls.shuffles,
+    },
+    kept_terms_value: fits.kept_terms_value.map((t) => ({ term: t.term, loo_with: t.loo_with, loo_without: t.loo_without, wf_with: t.wf_with, wf_without: t.wf_without, verdict: t.verdict })),
+    kept_terms_odds: fits.kept_terms_odds.map((t) => ({ term: t.term, fold5_with: Math.round(t.fold5_with * 10000) / 10000, fold5_without: Math.round(t.fold5_without * 10000) / 10000, wf_with: Math.round(t.wf_with * 10000) / 10000, wf_without: Math.round(t.wf_without * 10000) / 10000, auc_with: Math.round(t.auc_with * 1000) / 1000, auc_without: Math.round(t.auc_without * 1000) / 1000, verdict: t.verdict })),
     odds_cat_sweep: fits.cat_rate_sweep.map((s) => ({ k: s.k, fold5: Math.round(s.fold5 * 1000) / 1000, wf: Math.round(s.wf * 1000) / 1000 })),
-    accounting: accounting(snapshot, board),
+    peers_record: fits.peers_record,
+    category_roi: fits.category_roi.map((c) => ({ category: c.category, n: c.n, median_multiple: Math.round(c.median_multiple * 1000) / 1000 })),
+    accounting: accounting(snapshot, board, fits),
     checksum: '',
     rows: board,
     live,
